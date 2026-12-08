@@ -77,7 +77,7 @@
     },
     {
       "id": 8,
-      "content": "<|future1|>",
+      "content": "<|meta|>",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,
@@ -86,7 +86,7 @@
     },
     {
       "id": 9,
-      "content": "<|future2|>",
+      "content": "<|body|>",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,
@@ -205,8 +205,8 @@
       "<|system|>": 5,
       "<|user|>": 6,
       "<|assistant|>": 7,
-      "<|future1|>": 8,
-      "<|future2|>": 9,
+      "<|meta|>": 8,
+      "<|body|>": 9,
       "<|future3|>": 10,
       "<|future4|>": 11,
       "<|future5|>": 12,

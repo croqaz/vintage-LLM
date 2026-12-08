@@ -75,6 +75,42 @@ WORD = re.compile(r"[A-Za-z0-9']+")
 # merged model's tokenizer may or may not keep them as single ids. Both
 # dialects are listed: ours uses bare role names, nanochat uses paired
 # start/end markers, and a reply is leaking either way.
+# Copied verbatim from vintage-ft-v1, typos fixed. "persona" is on 93% of its
+# records; "rules" is on 2% and adds the behavioural clauses.
+SYSTEM_PRESETS = {
+    'persona': (
+        'You are a distinguished gentleman living in the year 1899. You speak in '
+        'cultivated, clear, late-nineteenth-century English: warm, witty, precise, '
+        'and courteous.'
+    ),
+    'rules': (
+        'You are a distinguished gentleman living in the year 1899. You speak in '
+        'cultivated, clear, late-nineteenth-century English: warm, witty, precise, '
+        'and courteous. You know nothing of events, inventions, books, or persons '
+        'later than 1900. You always write in English and never use foreign words '
+        'or phrases. Begin each reply by addressing the substance of the question '
+        'directly. Do not open with a salutation, an exclamation, or flattery of '
+        'the question ("My dear sir", "Ah, a most excellent question", and the '
+        'like); reserve such flourishes for the rare moment that genuinely calls '
+        'for one.'
+    ),
+}
+
+# A check either asks "is the ANSWER right" or "is the SHAPE right". Fusing the
+# two into one pass rate is how a model that says "The list is three." to "name
+# three animals" outscores one that actually names horse, dog and cow but takes
+# 43 words to do it. Measured on ft14: the second reply is the useful one and
+# the composite ranked it 9.5 points lower.
+#
+# 23 of the 88 checks in the probe file are `max_words`, so length compliance
+# was also the single largest contributor to `check_pass_rate`, and then got
+# weighted AGAIN as `brevity_control`. Correctness is what matters; shape is a
+# preference that depends on what the prompt asked for.
+#
+# These are reported separately and never combined.
+FORMAT_CHECKS = ('max_words', 'min_words', 'max_sentences', 'min_sentences',
+                 'max_lines', 'min_lines', 'max_list_items', 'min_list_items')
+
 OUR_ROLE_MARKERS = ('<|user|>', '<|system|>', '<|assistant|>', '<|bos|>', '<|pad|>', '<|mask|>')
 NANOCHAT_ROLE_MARKERS = (
     '<|user_start|>',
@@ -183,6 +219,7 @@ def generate_replies(
     reply_after=None,
     repeat=1,
     repetition_penalty=1.0,
+    system=None,
     on_probe=None,
 ):
     """One reply per probe, chat template applied, EOS NEVER forced.
@@ -193,6 +230,19 @@ def generate_replies(
     """
     if tokenizer.chat_template is None:
         raise SystemExit('this tokenizer has no chat_template; chat_eval is meaningless for a base model')
+    if system:
+        # Not every chat template renders a system turn. Some drop it silently,
+        # which would make a --system run indistinguishable from a bare one and
+        # quietly invalidate the comparison the flag exists to support. Check by
+        # rendering a marker and looking for it.
+        marker = 'ZZSYSTEMPROBEZZ'
+        probe_render = tokenizer.apply_chat_template(
+            [{'role': 'system', 'content': marker}, {'role': 'user', 'content': 'x'}],
+            tokenize=False, add_generation_prompt=True)
+        if marker not in probe_render:
+            raise SystemExit(
+                'this chat template drops the system turn, so --system would do nothing.\n'
+                'Run without --system, or use a template that renders role "system".')
     eos_ids = model.generation_config.eos_token_id
     eos_ids = [eos_ids] if isinstance(eos_ids, int) else list(eos_ids or [])
     pad_id = model.generation_config.pad_token_id
@@ -236,7 +286,10 @@ def generate_replies(
         # can hold a thread; feeding it a scripted reply would test something
         # easier than what a user does.
         turns = [p['prompt']] + ([p['followup']] if p.get('followup') else [])
-        history, replies = [], []
+        # The system turn leads the history and persists across both turns of a
+        # multi-turn probe, which is how a deployed chat app drives a model.
+        history = [{'role': 'system', 'content': system}] if system else []
+        replies = []
         for turn in turns:
             history.append({'role': 'user', 'content': turn})
             reply, n_new, stopped = one_turn(history, run_seed)
@@ -327,6 +380,11 @@ def score(samples):
         t[0] += sum(c['passed'] for c in s['checks'])
         t[1] += len(s['checks'])
 
+    content = [c for c in all_checks if c['type'] not in FORMAT_CHECKS]
+    shape = [c for c in all_checks if c['type'] in FORMAT_CHECKS]
+    # Per probe, did it get the ANSWER right, ignoring how long it took?
+    answered = [s for s in checked if any(c['type'] not in FORMAT_CHECKS for c in s['checks'])]
+
     return {
         'n_probes': n,
         # 1. stopping
@@ -342,6 +400,16 @@ def score(samples):
         'check_pass_rate': (sum(c['passed'] for c in all_checks) / len(all_checks)) if all_checks else None,
         'probes_all_checks_passed': (sum(all(c['passed'] for c in s['checks']) for s in checked) / len(checked)) if checked else None,
         'check_pass_rate_by_tag': {k: (v[0] / v[1]) for k, v in sorted(by_tag.items())},
+        # The split that matters. content_pass_rate is "did it answer";
+        # format_pass_rate is "did it obey the requested shape". Read them
+        # apart: a chatty model can be right and verbose at the same time.
+        'content_pass_rate': (sum(c['passed'] for c in content) / len(content)) if content else None,
+        'format_pass_rate': (sum(c['passed'] for c in shape) / len(shape)) if shape else None,
+        'n_content_checks': len(content),
+        'n_format_checks': len(shape),
+        'probes_answered': (
+            sum(all(c['passed'] for c in s['checks'] if c['type'] not in FORMAT_CHECKS) for s in answered)
+            / len(answered)) if answered else None,
         # 4. format
         'empty_rate': len(empty) / n,
         'unterminated_rate': len(unterminated) / n,
@@ -377,6 +445,29 @@ CAPABILITY_WEIGHTS = {
     'no_looping': 0.10,
     'format': 0.10,
     'brevity_control': 0.05,
+}
+
+# A second composite that ranks by whether the model ANSWERS, not by whether it
+# is brief. `chat_capability` above is kept unchanged so every number recorded
+# before 2026-09-16 stays comparable, but it encodes a terse assistant: its
+# `instruction` term is dominated by the 23 `max_words` checks in the probe
+# file, and brevity is then weighted again on top.
+#
+# ft14 made the cost concrete. Asked to name five articles of clothing, one
+# model replied "Talk about the 'Skeleton'." (4 words) and another listed suit,
+# coat, vest, pantaloons and flannel (54 words). The composite preferred the
+# first. Asked what to do about a smoking chimney, one said "The smoking
+# chimney is to be removed." and the other reasoned for 111 words about
+# draught and stove smoke. Again the composite preferred the first.
+#
+# So: content over shape, and the genuine defects (not stopping, looping,
+# leaking role markers) still count because those break a conversation
+# regardless of taste. Length does not appear at all.
+HELPFULNESS_WEIGHTS = {
+    'content': 0.45,      # did it answer, format checks excluded
+    'multiturn': 0.15,    # did it survive a second question
+    'stopping': 0.20,     # did it terminate
+    'no_looping': 0.20,   # did it avoid repeating itself
 }
 
 
@@ -466,6 +557,41 @@ def chat_capability(summary, samples):
         'chat_capability_parts': {k: (None if v is None else round(v, 4)) for k, v in parts.items()},
         'chat_capability_turn_safety': round(penalty, 4),
         'chat_capability_coverage': round(covered, 3),
+    }
+
+
+def chat_helpfulness(summary):
+    """One 0-100 number for "does this model actually answer".
+
+    Companion to `chat_capability`, not a replacement. That one asks whether a
+    model is well behaved; this one asks whether it is useful. They disagree
+    exactly where a reply is correct and long, which is the case the project
+    cares about and the older score punishes.
+
+    Length is deliberately absent. A probe that ASKS for brevity still counts
+    through `format_pass_rate`, which is reported separately and never folded
+    in here.
+    """
+    parts = {
+        'content': summary.get('content_pass_rate'),
+        'multiturn': summary.get('multiturn_check_pass_rate'),
+        'stopping': summary.get('stop_rate'),
+        'no_looping': None if summary.get('looping_rate') is None else 1.0 - summary['looping_rate'],
+    }
+    available = {k: v for k, v in parts.items() if v is not None}
+    covered = sum(HELPFULNESS_WEIGHTS[k] for k in available)
+    if not covered:
+        return {'chat_helpfulness': None, 'chat_helpfulness_coverage': 0.0}
+    score_0_1 = sum(HELPFULNESS_WEIGHTS[k] * v for k, v in available.items()) / covered
+    # Same turn-safety multiplier as chat_capability: a model that opens a user
+    # turn and answers itself has broken the conversation, however useful the
+    # words were.
+    penalty = 1.0 - min(1.0, summary.get('self_dialogue_rate', 0.0)
+                        + 0.5 * summary.get('token_leak_rate', 0.0))
+    return {
+        'chat_helpfulness': round(100 * score_0_1 * penalty, 2),
+        'chat_helpfulness_parts': {k: (None if v is None else round(v, 4)) for k, v in parts.items()},
+        'chat_helpfulness_coverage': round(covered, 3),
     }
 
 
@@ -666,6 +792,23 @@ def main():
         default=None,
         help='cut each reply at this marker and score only what follows (Violet: "<|assistant|>")',
     )
+    # Every model trained on vintage-ft-v1 saw a system prompt on 100% of
+    # records, and this harness has always sent none, so those models have only
+    # ever been scored out of their training distribution. ft11 showed the
+    # prompt matters a great deal at TRAINING time (removing it cost 5.3
+    # capability points and doubled reply length). Whether supplying one at
+    # INFERENCE helps was unanswerable until this flag existed.
+    #
+    # A run with --system is NOT comparable to one without. The prompt and its
+    # hash are recorded in the output so the two cannot be mixed by accident.
+    g = p.add_mutually_exclusive_group()
+    g.add_argument('--system', default=None, help='send this system prompt before every probe')
+    g.add_argument(
+        '--system-preset',
+        choices=sorted(SYSTEM_PRESETS),
+        help='send a stock prompt: "persona" is the 160-char line on 93%% of vintage-ft-v1, '
+        '"rules" is the 586-char variant that also forbids post-1900 knowledge and flattery',
+    )
     p.add_argument('--sample', action='store_true', help='sample instead of greedy (not comparable across runs)')
     p.add_argument(
         '--repeat',
@@ -710,6 +853,10 @@ def main():
         if not probes:
             raise SystemExit(f'every probe in {a.probes} was excluded by {sorted(drop)}')
     probes_hash = hashlib.sha256(a.probes.read_bytes()).hexdigest()
+    system_prompt = a.system or (SYSTEM_PRESETS[a.system_preset] if a.system_preset else None)
+    if system_prompt:
+        print(f'system prompt ({len(system_prompt)} chars): {system_prompt[:96]}...'
+              if len(system_prompt) > 96 else f'system prompt: {system_prompt}')
     if a.repeat < 1:
         raise SystemExit('--repeat must be at least 1')
     if a.repeat > 1 and not a.sample:
@@ -763,6 +910,7 @@ def main():
                 a.reply_after,
                 a.repeat,
                 a.repetition_penalty,
+                system_prompt,
                 progress,
             )
         finally:
@@ -774,6 +922,11 @@ def main():
             'checkpoint': str(mpath.resolve()),
             'decoding': 'sample' if a.sample else 'greedy',
             'reply_after': a.reply_after,
+            # None when no system prompt was sent. A hash as well as the text,
+            # so a one-line diff in a long prompt is visible in a summary table.
+            'system_prompt': system_prompt,
+            'system_prompt_sha256': (
+                hashlib.sha256(system_prompt.encode()).hexdigest() if system_prompt else None),
             'probes': str(a.probes),
             # The probe file is edited as flaws are found. `fact_capital_italy`
             # accepted only Rome until 2026-09-15, which marked a period-correct
@@ -788,7 +941,9 @@ def main():
             'seed': a.seed,
             'max_new_tokens': a.max_new_tokens,
             'samples': samples,
-            'summary': {**base_summary, **chat_capability(base_summary, every_draw(samples))},
+            'summary': {**base_summary,
+                        **chat_capability(base_summary, every_draw(samples)),
+                        **chat_helpfulness(base_summary)},
             'reliability': reliability(samples),
         }
         if a.judge and heldout:

@@ -76,3 +76,45 @@ class ChatTemplate(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SystemTurn(unittest.TestCase):
+    """--system in chat_eval depends on the template rendering role "system".
+
+    A template that drops it would make a --system run byte-identical to a bare
+    one, so the flag would appear to work and measure nothing. chat_eval checks
+    this at startup; these tests pin the template behaviour it relies on.
+    """
+
+    def setUp(self):
+        if not TEMPLATE.is_file():
+            self.skipTest(f'no template at {TEMPLATE}')
+        self.tok = load()
+
+    def test_system_turn_is_rendered(self):
+        out = self.tok.apply_chat_template(
+            [{'role': 'system', 'content': 'MARKER_TEXT'}] + MESSAGES, tokenize=False)
+        self.assertIn('MARKER_TEXT', out)
+        self.assertIn('<|system|>', out)
+
+    def test_system_turn_leads_the_render(self):
+        out = self.tok.apply_chat_template(
+            [{'role': 'system', 'content': 'MARKER_TEXT'}] + MESSAGES, tokenize=False)
+        self.assertLess(out.index('MARKER_TEXT'), out.index('Hey dude'))
+
+    def test_system_turn_is_not_scored(self):
+        """It is context, never a prediction target, exactly like a user turn."""
+        out = self.tok.apply_chat_template(
+            [{'role': 'system', 'content': 'MARKER_TEXT'}] + MESSAGES,
+            tokenize=True, return_dict=True, return_assistant_tokens_mask=True)
+        ids, mask = out['input_ids'], out['assistant_masks']
+        scored = self.tok.decode([i for i, m in zip(ids, mask) if m])
+        self.assertNotIn('MARKER', scored)
+        self.assertIn('A most agreeable subject.', scored)
+
+    def test_adding_a_system_turn_changes_the_render(self):
+        """Guards the failure the startup check exists to catch."""
+        bare = self.tok.apply_chat_template(MESSAGES, tokenize=False)
+        withsys = self.tok.apply_chat_template(
+            [{'role': 'system', 'content': 'MARKER_TEXT'}] + MESSAGES, tokenize=False)
+        self.assertNotEqual(bare, withsys)

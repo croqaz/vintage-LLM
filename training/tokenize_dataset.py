@@ -3,7 +3,7 @@
 Tokenize text files into sharded binary (.bin) files for LLM pre-training.
 
 Reads plain text (.txt), JSON Lines (.jsonl/.ndjson), or Parquet (.parquet)
-files and produces uint16 binary shards (e.g. train_0000.bin, train_0001.bin)
+files, and zstd-compressed text/JSONL (.txt.zst, .jsonl.zst, ...), and produces uint16 binary shards (e.g. train_0000.bin, train_0001.bin)
 compatible with BinaryTokenDataset in base_train.py.
 
 Input files are expected to already contain EOS ending (from
@@ -19,6 +19,7 @@ Usage:
     python training/tokenize_dataset.py train-text/*.txt --output training/train.bin
     python training/tokenize_dataset.py valid-text/*.txt --output training/valid.bin
     python training/tokenize_dataset.py data/**/*.jsonl --output training/train.bin --no-shuffle
+    python training/tokenize_dataset.py data/split/*-train.jsonl.zst --output training/data/train.bin
 """
 
 import argparse
@@ -35,6 +36,7 @@ from random import Random
 import numpy as np
 import orjson
 import pyarrow.parquet as pq
+from compression import zstd
 from tokenizers.pre_tokenizers import ByteLevel
 from transformers import AutoTokenizer
 
@@ -72,9 +74,20 @@ def wrap(t: str, eos: str) -> str:
     return t
 
 
+ZST_SUFFIX = '.zst'
+
+
+def open_text(path: Path):
+    """UTF-8 text reader; transparently decompresses .zst (streamed, never whole-file)."""
+    if path.suffix.lower() == ZST_SUFFIX:
+        return zstd.open(path, 'rt', encoding='utf-8')
+    return open(path, encoding='utf-8')
+
+
 def read_txt(path: Path, eos: str) -> Iterator[str]:
     """Yield the entire file as a single document."""
-    content = path.read_text(encoding='utf-8').strip()
+    with open_text(path) as fh:
+        content = fh.read().strip()
     if content:
         yield wrap(content, eos)
 
@@ -82,7 +95,7 @@ def read_txt(path: Path, eos: str) -> Iterator[str]:
 def read_jsonl(path: Path, eos: str) -> Iterator[str]:
     """Yield documents from a JSON Lines file, extracting the 'text' field
     from each line. Reads lazily, one line at a time."""
-    with open(path, encoding='utf-8') as fh:
+    with open_text(path) as fh:
         for line_num, line in enumerate(fh, 1):
             line = line.strip()
             if not line:
@@ -124,6 +137,25 @@ READERS = {
     '.ndjson': read_jsonl,
     '.parquet': read_parquet,
 }
+# Formats that may also arrive zstd-compressed. Parquet compresses internally.
+ZST_READABLE = ('.md', '.txt', '.text', '.jsonl', '.ndjson')
+
+
+def input_ext(path: Path) -> str:
+    """'a.jsonl' -> '.jsonl'; 'a.jsonl.zst' -> '.jsonl.zst'."""
+    ext = path.suffix.lower()
+    if ext == ZST_SUFFIX:
+        ext = Path(path.stem).suffix.lower() + ZST_SUFFIX
+    return ext
+
+
+def get_reader(path: Path):
+    """Reader for *path*, or None if the extension is not supported."""
+    ext = input_ext(path)
+    if ext.endswith(ZST_SUFFIX):
+        inner = ext[: -len(ZST_SUFFIX)]
+        return READERS[inner] if inner in ZST_READABLE else None
+    return READERS.get(ext)
 
 
 # ============================================================================
@@ -253,7 +285,8 @@ def resolve_inputs(patterns: list[str]) -> list[Path]:
     for pattern in patterns:
         plain = Path(pattern)
         if plain.is_dir():
-            for ext in READERS:
+            exts = [*READERS, *(e + ZST_SUFFIX for e in ZST_READABLE)]
+            for ext in exts:
                 for match in sorted(plain.rglob(f'*{ext}')):
                     _add(match)
         elif '*' in pattern or '?' in pattern:
@@ -410,14 +443,13 @@ def main() -> None:
 
     with ShardWriter(output_path) as writer:
         for file_idx, fpath in enumerate(files, 1):
-            ext = fpath.suffix.lower()
-            reader = READERS.get(ext)
+            reader = get_reader(fpath)
             if reader is None:
-                print(f'[{file_idx}/{len(files)}] {fpath.name}  — unknown extension {ext}, skipping')
+                print(f'[{file_idx}/{len(files)}] {fpath.name}  — unknown extension {input_ext(fpath)}, skipping')
                 continue
 
             t0 = time.perf_counter()
-            input_bytes = fpath.stat().st_size
+            input_bytes = fpath.stat().st_size  # on-disk size, i.e. compressed for .zst
 
             # Stream documents through tokenization in batches so we never
             # hold an entire file's worth of text/tokens in memory at once.

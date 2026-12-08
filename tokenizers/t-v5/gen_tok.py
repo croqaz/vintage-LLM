@@ -50,8 +50,8 @@ TARGET_VOCAB = 32_768
 MIN_FREQUENCY = 1000
 TOP_WORDS = 2_000
 RECIPE = 'plain-bytelevel-v1'  # cache key component; no custom regex
-SPECIAL_TOKENS = ['<|pad|>', '<|unk|>', '<|mask|>', '<|bos|>', '<|eos|>', '<|system|>', '<|user|>', '<|assistant|>'] + [
-    f'<|future{i}|>' for i in range(1, 9)
+SPECIAL_TOKENS = ['<|pad|>', '<|unk|>', '<|mask|>', '<|bos|>', '<|eos|>', '<|system|>', '<|user|>',
+                  '<|assistant|>', '<|meta|>', '<|body|>'] + [f'<|future{i}|>' for i in range(1, 7)
 ]
 
 # all 100 bare digit-pair chunks must exist; missing ones are APPENDED at the
